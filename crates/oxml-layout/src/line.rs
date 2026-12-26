@@ -1536,6 +1536,12 @@ fn build_breakable_segments(
                     )?;
                     continue;
                 }
+                if current_group.last().and_then(group_text).is_some() {
+                    segments.push(BreakableSegment::Items(
+                        std::mem::take(&mut current_group),
+                        std::mem::take(&mut current_origins),
+                    ));
+                }
                 let break_points = segment
                     .hyphenation_language()
                     .map_or_else(Vec::new, |language| {
@@ -1566,6 +1572,12 @@ fn build_breakable_segments(
             | InlineItem::Image { .. }
             | InlineItem::Group { .. }
             | InlineItem::Figure { .. } => {
+                if current_group.last().and_then(group_text).is_some() {
+                    segments.push(BreakableSegment::Items(
+                        std::mem::take(&mut current_group),
+                        std::mem::take(&mut current_origins),
+                    ));
+                }
                 if capture_origins
                     && matches!(item, InlineItem::Group { .. } | InlineItem::Figure { .. })
                 {
@@ -1636,8 +1648,9 @@ fn append_legacy_breakable_item(
             continue;
         }
 
-        // If this chunk starts with whitespace, treat as a break opportunity
-        if !current_group.is_empty() && chunk.starts_with(|c: char| c.is_whitespace()) {
+        // A change of type is no place to break: whether a line may break where
+        // this run meets the text before it is read from the words themselves.
+        if tb.start == 0 && break_allowed_between(current_group, chunk) {
             segments.push(BreakableSegment::Items(
                 std::mem::take(current_group),
                 std::mem::take(current_origins),
@@ -1696,22 +1709,36 @@ fn append_legacy_breakable_item(
             })));
         }
 
-        if tb.is_break {
+        // The end of a run is always reported as an opportunity; the next run
+        // decides it.
+        if tb.is_break && tb.end < seg.text.len() {
             segments.push(BreakableSegment::Items(
                 std::mem::take(current_group),
                 std::mem::take(current_origins),
             ));
         }
     }
-
-    // Flush any remaining
-    if !current_group.is_empty() {
-        segments.push(BreakableSegment::Items(
-            std::mem::take(current_group),
-            std::mem::take(current_origins),
-        ));
-    }
     Ok(())
+}
+
+/// The characters an item of a group prints, for text items.
+fn group_text(item: &InlineItem) -> Option<&str> {
+    match item {
+        InlineItem::Text(segment) | InlineItem::HyphenatedText { segment, .. } => {
+            Some(&segment.text)
+        }
+        InlineItem::MultilingualText(span) => Some(span.text()),
+        _ => None,
+    }
+}
+
+/// Whether the words allow a line to break between the text already grouped
+/// and `next`, whatever changes of type divide them (UAX #14 over both).
+fn break_allowed_between(group: &[InlineItem], next: &str) -> bool {
+    let before: String = group.iter().filter_map(group_text).collect();
+    !before.is_empty()
+        && unicode_linebreak::linebreaks(&format!("{before}{next}"))
+            .any(|(at, _)| at == before.len())
 }
 
 /// Create a sub-segment InlineItem from a byte range within a TextSegment.
@@ -2656,6 +2683,65 @@ mod tests {
             work_failures.is_empty(),
             "actual monotone prefix work after all semantic checks: {work_failures:?}"
         );
+    }
+
+    #[test]
+    fn a_change_of_type_is_no_place_to_break_a_line() {
+        let mut fm = FontManager::new_deterministic().expect("bundled fonts should load");
+        let font = fm
+            .resolve_font(Some("Carlito"), false, false)
+            .expect("font");
+        let lines_of = |runs: &[&str], fits: &str| -> Vec<String> {
+            let shaped = |text: &str| fm.shape_text(font, text, 12.0).expect("shapes");
+            let items: Vec<InlineItem> = runs
+                .iter()
+                .map(|text| {
+                    let shape = shaped(text);
+                    let mut segment = make_text_segment(text, shape.width);
+                    segment.font_id = font;
+                    segment.glyph_ids = shape.glyph_ids;
+                    segment.advances = shape.advances;
+                    InlineItem::Text(segment)
+                })
+                .collect();
+            let params = LineBreakParams {
+                available_width: shaped(fits).width + 0.5,
+                ..LineBreakParams::default()
+            };
+            break_into_lines(&items, &params, &fm)
+                .expect("breaks")
+                .iter()
+                .map(|line| {
+                    line.items
+                        .iter()
+                        .filter_map(|item| match item {
+                            LineItem::Text(segment) => Some(segment.text.clone()),
+                            LineItem::MultilingualText(span) => Some(span.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect()
+        };
+
+        // a comma after italics, a bracket before italics, a quote before bold
+        assert_eq!(
+            lines_of(&["see Penn", ", 26"], "see Penn"),
+            ["see", "Penn, 26"]
+        );
+        assert_eq!(
+            lines_of(&["apart (", "compare"], "apart ("),
+            ["apart", "(compare"]
+        );
+        assert_eq!(
+            lines_of(&["said \u{201c}", "No"], "said \u{201c}"),
+            ["said", "\u{201c}No"]
+        );
+        // a space on either side of the change still allows the break
+        assert_eq!(lines_of(&["alpha ", "beta"], "alpha"), ["alpha", "beta"]);
+        assert_eq!(lines_of(&["alpha", " beta"], "alpha"), ["alpha", "beta"]);
     }
 
     fn make_text_segment(text: &str, width: f64) -> TextSegment {
